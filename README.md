@@ -49,7 +49,7 @@ import io.tornadoapi.sdk.model.*;
 
 TornadoClient tornado = TornadoClient.create(System.getenv("TORNADO_API_KEY"));
 CreateJobResponse created = tornado.createJob(
-        CreateJobRequest.builder("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        CreateJobRequest.builder("https://www.youtube.com/watch?v=VIDEO_ID")
                 .format("mp4").maxResolution("1080").build());
 Job job = tornado.waitForJob(created.jobId());
 System.out.println(job.status() + " " + job.s3Url());
@@ -68,7 +68,7 @@ switch (job.status()) {
     case COMPLETED -> download(job.s3Url());            // use the URL unchanged, query string included
     case WARNING -> {
         if ("age_restricted".equals(job.failureKind())) {
-            // resubmit with the cookies of an age-verified account
+            // record the outcome: the video is restricted to signed-in adult viewers
         }
         markUnavailable(job.url(), job.failureKind(), job.error());
     }
@@ -90,9 +90,9 @@ if (batch.isBatch()) {
 
 // Up to 100 jobs in one request, sharing the same options
 BulkJobResponse bulk = tornado.createBulkJobs(BulkJobRequest.builder()
-        .addJob("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "never-gonna-give-you-up")
-        .addJob("https://www.youtube.com/watch?v=9bZkp7q19f0")
-        .folder("music-videos").format("mp4").build());
+        .addJob("https://www.youtube.com/watch?v=VIDEO_ID", "first")
+        .addJob("https://www.youtube.com/watch?v=VIDEO_ID_2")
+        .folder("webinars").format("mp4").build());
 
 // Several excerpts of one video, one job
 tornado.createJob(CreateJobRequest.builder(url).clips(Clip.of("00:00:10", "00:00:40"), Clip.of("90", "120")).build());
@@ -236,6 +236,10 @@ docker run --rm --memory 2g -v "$PWD":/work -w /work maven:3.9-eclipse-temurin-1
 # with the Kotlin usage test:
 docker run --rm --memory 2g -v "$PWD":/work -w /work maven:3.9-eclipse-temurin-17 mvn -q -Pkotlin test
 ```
+
+## Content and rights
+
+Only submit content you own, have licensed, or are otherwise authorized to use. A public URL does not grant the right to copy or reuse its content. Use of the API is subject to the [Terms of Service](https://tornadoapi.io/terms) and the [Acceptable Use Policy](https://tornadoapi.io/acceptable-use). Rights holders can report content at [tornadoapi.io/notice-and-takedown](https://tornadoapi.io/notice-and-takedown).
 
 ## License
 
