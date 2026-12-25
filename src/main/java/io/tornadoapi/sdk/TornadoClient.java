@@ -17,6 +17,7 @@ import io.tornadoapi.sdk.model.InlineStorage;
 import io.tornadoapi.sdk.model.IsShortResult;
 import io.tornadoapi.sdk.model.Job;
 import io.tornadoapi.sdk.model.JobList;
+import io.tornadoapi.sdk.model.JobStatus;
 import io.tornadoapi.sdk.model.ListJobsParams;
 import io.tornadoapi.sdk.model.Metadata;
 import io.tornadoapi.sdk.model.RenameBatchJobsResponse;
@@ -26,8 +27,10 @@ import io.tornadoapi.sdk.model.StartBatchResponse;
 import io.tornadoapi.sdk.model.Usage;
 
 import java.io.IOException;
+import java.net.ConnectException;
 import java.net.URI;
 import java.net.http.HttpClient;
+import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
@@ -44,7 +47,14 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiFunction;
+import java.util.function.Predicate;
 
 /**
  * Client for the Tornado API ({@code https://api.tornadoapi.io}).
@@ -64,16 +74,17 @@ import java.util.concurrent.ThreadLocalRandom;
  * ({@code Retry-After} header, or a {@code retry_after} field in the JSON body), the SDK waits
  * exactly that long; if the advice exceeds {@link Builder#maxRetryDelay(Duration)}, it gives up and
  * throws so that you can decide. Requests that create jobs ({@code POST /jobs},
- * {@code POST /jobs/bulk}, {@code POST /jobs/{id}/retry}) are retried on 5xx only when the server
- * sent such advice, and never after a network error: the documentation warns that a failed
+ * {@code POST /jobs/bulk}, {@code POST /jobs/{id}/retry}) are retried on 5xx only for a 503 that
+ * carries such advice, and never after a network error: the documentation warns that a failed
  * admission can follow a write that did happen, so a blind resend could create a duplicate job.
+ * Every other request is also retried after a network error or a timeout.
  *
  * <p>The API key is sent only in the {@code x-api-key} header. It never appears in
  * {@link #toString()}, exception messages or exception bodies.
  */
 public final class TornadoClient {
     /** SDK version. */
-    public static final String VERSION = "0.1.0";
+    public static final String VERSION = "0.2.0";
     /** Value of the {@code User-Agent} header sent with every request. */
     public static final String USER_AGENT = "tornado-sdk-java/" + VERSION;
     /** Production API base URL. */
@@ -82,6 +93,10 @@ public final class TornadoClient {
     static final String API_KEY_HEADER = "x-api-key";
     static final String REDACTED = "[REDACTED]";
     private static final int MAX_ERROR_TEXT = 2000;
+    /** Shortest time given to a request sent close to the end of a wait. */
+    private static final Duration LAST_READ_TIMEOUT = Duration.ofSeconds(1);
+    private static final String ID_LOST = ": the API accepted the request, so the job was created but its ID was lost;"
+            + " list your jobs before submitting again";
 
     private static final ObjectMapper MAPPER = JsonMapper.builder()
             .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
@@ -128,6 +143,11 @@ public final class TornadoClient {
     /**
      * {@code POST /jobs}: creates a download job, or a batch for a playlist, channel or Spotify
      * show URL (see {@link CreateJobResponse#isBatch()}).
+     *
+     * <p>Listing a large playlist, channel or show can take minutes: raise
+     * {@link Builder#requestTimeout(Duration)} for such URLs. Beyond about 2 minutes, a gateway can
+     * answer 5xx while the batch is still created. After a timeout or a 5xx, look for the batch with
+     * {@link #listJobs(ListJobsParams)} ({@link Job#batchId()}) before submitting again.
      */
     public CreateJobResponse createJob(CreateJobRequest request) {
         Objects.requireNonNull(request, "request");
@@ -158,9 +178,28 @@ public final class TornadoClient {
     /**
      * {@code DELETE /jobs/{id}}: cancels a queued or in-flight job. A job cancelled while
      * downloading is billed for the data already downloaded; see {@link CancelJobResponse#status()}.
+     *
+     * <p>When the answer of a first attempt is lost and the retry is refused, the SDK reads the job:
+     * if it is Cancelled, the cancellation worked and this method returns normally.
      */
     public CancelJobResponse cancelJob(String jobId) {
-        return send("DELETE", "/jobs/" + segment(jobId, "jobId"), null, null, false, CancelJobResponse.class);
+        try {
+            return send("DELETE", "/jobs/" + segment(jobId, "jobId"), null, null, false, CancelJobResponse.class);
+        } catch (BadRequestException refusal) {
+            if (refusedAfter(refusal) != null && isCancelled(jobId, refusal)) {
+                return new CancelJobResponse("Job cancelled", jobId, "cancelled");
+            }
+            throw refusal;
+        }
+    }
+
+    private boolean isCancelled(String jobId, BadRequestException refusal) {
+        try {
+            return getJob(jobId).status() == JobStatus.CANCELLED;
+        } catch (TornadoException e) {
+            refusal.addSuppressed(e);
+            return false;
+        }
     }
 
     /**
@@ -176,7 +215,7 @@ public final class TornadoClient {
      * storage (no body).
      */
     public DeleteFileResponse deleteJobFile(String jobId) {
-        return send("DELETE", "/jobs/" + segment(jobId, "jobId") + "/file", null, null, false, DeleteFileResponse.class);
+        return deleteJobFile(jobId, (Object) null);
     }
 
     /**
@@ -186,8 +225,17 @@ public final class TornadoClient {
      */
     public DeleteFileResponse deleteJobFile(String jobId, InlineStorage storage) {
         Objects.requireNonNull(storage, "storage");
-        Map<String, Object> body = Collections.singletonMap("storage", storage.toPayload());
-        return send("DELETE", "/jobs/" + segment(jobId, "jobId") + "/file", null, body, false, DeleteFileResponse.class);
+        return deleteJobFile(jobId, Collections.singletonMap("storage", storage.toPayload()));
+    }
+
+    private DeleteFileResponse deleteJobFile(String jobId, Object body) {
+        try {
+            return send("DELETE", "/jobs/" + segment(jobId, "jobId") + "/file", null, body, false, DeleteFileResponse.class);
+        } catch (BadRequestException refusal) {
+            // "No file to delete" can be the work of the earlier attempt: its failure is the one to act on.
+            TornadoException first = refusedAfter(refusal);
+            throw first != null ? first : refusal;
+        }
     }
 
     /** Polls {@code GET /jobs/{id}} with {@link WaitOptions#defaults()} until the job is final. */
@@ -204,21 +252,9 @@ public final class TornadoClient {
      *                                     job keeps running on the server)
      */
     public Job waitForJob(String jobId, WaitOptions options) {
-        segment(jobId, "jobId");
         Objects.requireNonNull(options, "options");
-        long deadline = ticker.nanoTime() + options.getTimeout().toNanos();
-        while (true) {
-            Job job = getJob(jobId);
-            if (job.isTerminal()) {
-                return job;
-            }
-            long remaining = deadline - ticker.nanoTime();
-            if (remaining <= 0) {
-                throw new TornadoWaitTimeoutException(jobId, options.getTimeout(), job, null,
-                        job.status().apiValue() != null ? job.status().apiValue() : "unknown");
-            }
-            sleep(min(options.getPollInterval(), Duration.ofNanos(remaining)));
-        }
+        return poll("/jobs/" + segment(jobId, "jobId"), Job.class, Job::isTerminal, options,
+                (last, cause) -> TornadoWaitTimeoutException.forJob(jobId, options.getTimeout(), last, cause));
     }
 
     // ---------------------------------------------------------------------------------------
@@ -271,18 +307,31 @@ public final class TornadoClient {
      * @throws TornadoWaitTimeoutException when {@link WaitOptions#getTimeout()} elapses first
      */
     public Batch waitForBatch(String batchId, WaitOptions options) {
-        segment(batchId, "batchId");
         Objects.requireNonNull(options, "options");
-        long deadline = ticker.nanoTime() + options.getTimeout().toNanos();
+        return poll("/batch/" + segment(batchId, "batchId"), Batch.class, Batch::isDone, options,
+                (last, cause) -> TornadoWaitTimeoutException.forBatch(batchId, options.getTimeout(), last, cause));
+    }
+
+    private <T> T poll(String path, Class<T> type, Predicate<T> isOver, WaitOptions options,
+                       BiFunction<T, TornadoException, TornadoWaitTimeoutException> timeout) {
+        long deadline = ticker.nanoTime() + nanos(options.getTimeout());
+        T last = null;
         while (true) {
-            Batch batch = getBatch(batchId);
-            if (batch.isDone()) {
-                return batch;
+            try {
+                last = send("GET", path, null, null, false, type, deadline);
+            } catch (TornadoConnectionException | RateLimitException | ServerException e) {
+                // The timer of HttpClient counts in milliseconds: it can end the last attempt just before the limit.
+                if (deadline - ticker.nanoTime() > TimeUnit.MILLISECONDS.toNanos(1)) {
+                    throw e;
+                }
+                throw timeout.apply(last, e);
+            }
+            if (isOver.test(last)) {
+                return last;
             }
             long remaining = deadline - ticker.nanoTime();
             if (remaining <= 0) {
-                throw new TornadoWaitTimeoutException(batchId, options.getTimeout(), null, batch,
-                        batch.status().apiValue() != null ? batch.status().apiValue() : "unknown");
+                throw timeout.apply(last, null);
             }
             sleep(min(options.getPollInterval(), Duration.ofNanos(remaining)));
         }
@@ -335,38 +384,60 @@ public final class TornadoClient {
 
     private <T> T send(String method, String path, Map<String, String> query, Object body,
                        boolean createsJobs, Class<T> type) {
+        return send(method, path, query, body, createsJobs, type, null);
+    }
+
+    /**
+     * {@code deadline} ({@link Ticker#nanoTime()}, or {@code null}): no retry starts after it, and each
+     * attempt is cut there, except that it always has {@link #LAST_READ_TIMEOUT}.
+     */
+    private <T> T send(String method, String path, Map<String, String> query, Object body,
+                       boolean createsJobs, Class<T> type, Long deadline) {
         URI uri = URI.create(baseUrl + path + queryString(query));
         byte[] payload = body == null ? null : toJson(body);
         String label = method + " " + path;
+        TornadoException ambiguous = null;
         int attempt = 0;
         while (true) {
+            Duration limit = deadline == null ? requestTimeout : min(requestTimeout,
+                    max(LAST_READ_TIMEOUT, Duration.ofNanos(deadline - ticker.nanoTime())));
+            AtomicInteger statusReceived = new AtomicInteger();
             HttpResponse<byte[]> response;
             try {
-                response = http.send(buildRequest(method, uri, payload), HttpResponse.BodyHandlers.ofByteArray());
+                response = exchange(buildRequest(method, uri, payload, limit), limit, statusReceived);
             } catch (IOException e) {
-                if (!createsJobs && attempt < maxRetries) {
-                    sleep(backoff(attempt));
+                TornadoConnectionException error = connectionError(label, limit,
+                        createsJobs && isSuccess(statusReceived.get()) ? ID_LOST : "", e);
+                if (ambiguous == null && !neverConnected(e)) {
+                    ambiguous = error;
+                }
+                if (!createsJobs && attempt < maxRetries && sleepBeforeRetry(backoff(attempt), deadline)) {
                     attempt++;
                     continue;
                 }
-                throw connectionError(label, e);
+                throw error;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new TornadoException("Interrupted during " + label, e);
             }
 
             int status = response.statusCode();
-            if (status >= 200 && status < 300) {
-                return parse(response.body(), type, label);
+            if (isSuccess(status)) {
+                return parse(response.body(), type, label, createsJobs ? ID_LOST : "");
             }
 
             TornadoApiException error = apiError(response);
+            if (ambiguous != null) {
+                error.addSuppressed(ambiguous);
+            } else if (status >= 500) {
+                ambiguous = error;
+            }
             if (isRetryable(status) && attempt < maxRetries) {
                 Duration advice = error.getRetryAfter();
-                if (!(createsJobs && status >= 500 && advice == null)) {
+                // Other 5xx, such as a gateway's 504, can follow a job creation that did happen.
+                if (!createsJobs || status == 429 || (status == 503 && advice != null)) {
                     Duration wait = advice != null ? advice : backoff(attempt);
-                    if (wait.compareTo(maxRetryDelay) <= 0) {
-                        sleep(wait);
+                    if (wait.compareTo(maxRetryDelay) <= 0 && sleepBeforeRetry(wait, deadline)) {
                         attempt++;
                         continue;
                     }
@@ -376,9 +447,49 @@ public final class TornadoClient {
         }
     }
 
-    private HttpRequest buildRequest(String method, URI uri, byte[] payload) {
+    /**
+     * Sends once, for at most {@code limit}, body included. {@link HttpRequest#timeout()} stops at the
+     * headers, and only it closes a connection still being opened. {@code statusReceived} keeps the
+     * status even when the body never arrives.
+     */
+    private HttpResponse<byte[]> exchange(HttpRequest request, Duration limit, AtomicInteger statusReceived)
+            throws IOException, InterruptedException {
+        CompletableFuture<HttpResponse<byte[]>> call = http.sendAsync(request, info -> {
+            statusReceived.set(info.statusCode());
+            return HttpResponse.BodySubscribers.ofByteArray();
+        });
+        try {
+            return call.get(nanos(limit), TimeUnit.NANOSECONDS);
+        } catch (TimeoutException e) {
+            throw new HttpTimeoutException("response not received in time");
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            throw cause instanceof IOException ? (IOException) cause : new IOException(cause);
+        } finally {
+            call.cancel(true);
+        }
+    }
+
+    /**
+     * The failure of an earlier attempt that may have reached the API and done the work which this
+     * answer refuses to do again. {@code null} when there is none, or for a refusal other than a 400.
+     */
+    private static TornadoException refusedAfter(BadRequestException refusal) {
+        return refusal.getStatusCode() == 400 && refusal.getSuppressed().length > 0
+                ? (TornadoException) refusal.getSuppressed()[0] : null;
+    }
+
+    private static boolean neverConnected(IOException e) {
+        return e instanceof ConnectException || e instanceof HttpConnectTimeoutException;
+    }
+
+    private static boolean isSuccess(int status) {
+        return status >= 200 && status < 300;
+    }
+
+    private HttpRequest buildRequest(String method, URI uri, byte[] payload, Duration limit) {
         HttpRequest.Builder rb = HttpRequest.newBuilder(uri)
-                .timeout(requestTimeout)
+                .timeout(limit)
                 .header(API_KEY_HEADER, apiKey)
                 .header("User-Agent", USER_AGENT)
                 .header("Accept", "application/json");
@@ -408,18 +519,19 @@ public final class TornadoClient {
         return Duration.ofMillis(Math.min(delay + jitter, cap));
     }
 
-    private <T> T parse(byte[] body, Class<T> type, String label) {
+    private <T> T parse(byte[] body, Class<T> type, String label, String consequence) {
         if (body == null || body.length == 0) {
-            throw new TornadoException("Empty response body from " + label);
+            throw new TornadoException("Empty response body from " + label + consequence);
         }
         try {
             T value = MAPPER.readValue(body, type);
             if (value == null) {
-                throw new TornadoException("Null response body from " + label);
+                throw new TornadoException("Null response body from " + label + consequence);
             }
             return value;
         } catch (IOException e) {
-            throw new TornadoException("Could not parse the response of " + label + ": " + e.getClass().getSimpleName());
+            throw new TornadoException("Could not parse the response of " + label + " (" + e.getClass().getSimpleName()
+                    + ")" + consequence);
         }
     }
 
@@ -490,13 +602,13 @@ public final class TornadoClient {
         }
     }
 
-    private TornadoConnectionException connectionError(String label, IOException e) {
+    private TornadoConnectionException connectionError(String label, Duration limit, String consequence, IOException e) {
         String detail = e.getMessage() == null ? e.getClass().getSimpleName()
                 : e.getClass().getSimpleName() + ": " + redact(e.getMessage());
         if (e instanceof HttpTimeoutException) {
-            return new TornadoTimeoutException(label + " timed out after " + requestTimeout + " (" + detail + ")", e);
+            return new TornadoTimeoutException(label + " timed out after " + limit + " (" + detail + ")" + consequence, e);
         }
-        return new TornadoConnectionException(label + " failed: " + detail, e);
+        return new TornadoConnectionException(label + " failed: " + detail + consequence, e);
     }
 
     private String redact(String s) {
@@ -515,8 +627,34 @@ public final class TornadoClient {
         }
     }
 
+    /** Sleeps {@code wait}, or only until {@code deadline} and returns {@code false} when it comes first. */
+    private boolean sleepBeforeRetry(Duration wait, Long deadline) {
+        Duration remaining = deadline == null ? null : Duration.ofNanos(deadline - ticker.nanoTime());
+        if (remaining == null || wait.compareTo(remaining) < 0) {
+            sleep(wait);
+            return true;
+        }
+        if (!remaining.isNegative()) {
+            sleep(remaining);
+        }
+        return false;
+    }
+
+    /** {@link Duration#toNanos()} without overflow: about 292 years at most. */
+    private static long nanos(Duration d) {
+        try {
+            return d.toNanos();
+        } catch (ArithmeticException e) {
+            return Long.MAX_VALUE;
+        }
+    }
+
     private static Duration min(Duration a, Duration b) {
         return a.compareTo(b) <= 0 ? a : b;
+    }
+
+    private static Duration max(Duration a, Duration b) {
+        return a.compareTo(b) >= 0 ? a : b;
     }
 
     private static byte[] toJson(Object body) {
@@ -554,6 +692,10 @@ public final class TornadoClient {
         Objects.requireNonNull(id, name);
         if (id.isBlank()) {
             throw new IllegalArgumentException(name + " must not be blank");
+        }
+        if (id.equals(".") || id.equals("..")) {
+            // Encoding leaves dots as they are: a proxy could resolve them to another route.
+            throw new IllegalArgumentException(name + " is not a valid identifier");
         }
         return encode(id);
     }
@@ -615,7 +757,7 @@ public final class TornadoClient {
             return this;
         }
 
-        /** Timeout of each HTTP request (default 60 seconds). */
+        /** Timeout of each HTTP request, response body included (default 60 seconds). */
         public Builder requestTimeout(Duration requestTimeout) {
             this.requestTimeout = positive(requestTimeout, "requestTimeout");
             return this;
@@ -652,8 +794,9 @@ public final class TornadoClient {
         }
 
         /**
-         * Custom {@link HttpClient} (proxy, executor, TLS settings). Configure it not to follow
-         * redirects. When set, {@link #connectTimeout(Duration)} is ignored.
+         * Custom {@link HttpClient} (proxy, executor, TLS settings). It must not follow redirects:
+         * {@link #build()} refuses any policy other than {@link HttpClient.Redirect#NEVER}, the JDK
+         * default. When set, {@link #connectTimeout(Duration)} is ignored.
          */
         public Builder httpClient(HttpClient httpClient) {
             this.httpClient = Objects.requireNonNull(httpClient, "httpClient");
@@ -666,14 +809,26 @@ public final class TornadoClient {
         }
 
         /**
-         * @throws IllegalArgumentException when the API key is missing or blank
+         * @throws IllegalArgumentException when the API key is missing, blank, or holds a character
+         *                                  that an HTTP header cannot carry (a line break for example),
+         *                                  or when the custom {@link HttpClient} follows redirects
          */
         public TornadoClient build() {
             if (apiKey == null || apiKey.isBlank()) {
                 throw new IllegalArgumentException("An API key is required");
             }
+            try {
+                HttpRequest.newBuilder().header(API_KEY_HEADER, apiKey);
+            } catch (IllegalArgumentException e) {
+                // The JDK message quotes the key: do not keep it, even as a cause.
+                throw new IllegalArgumentException("The API key holds a character that an HTTP header cannot carry");
+            }
             if (initialRetryDelay.compareTo(maxRetryDelay) > 0) {
                 throw new IllegalArgumentException("initialRetryDelay must not exceed maxRetryDelay");
+            }
+            if (httpClient != null && httpClient.followRedirects() != HttpClient.Redirect.NEVER) {
+                throw new IllegalArgumentException("The HttpClient must not follow redirects, which would send the API key"
+                        + " to another host: build it with followRedirects(HttpClient.Redirect.NEVER)");
             }
             return new TornadoClient(this);
         }

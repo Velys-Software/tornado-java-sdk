@@ -10,7 +10,7 @@ import java.util.List;
  *
  * @param kind               same value as {@code failure_kind}, for example {@code geo_blocked}
  * @param message            same text as the job's {@code error}
- * @param detectedBy         {@code precheck}, {@code native}, {@code destination} or {@code worker}
+ * @param detectedBy         check that found the failure, for example {@code precheck} or {@code destination}
  * @param allowedCountries   {@code geo_blocked} only: ISO codes where the video is available
  * @param blockedCountries   {@code geo_blocked} only: ISO codes where the video is blocked
  * @param scheduledStartUnix {@code live_upcoming} only: scheduled start, Unix seconds UTC

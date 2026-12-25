@@ -1,23 +1,35 @@
 package io.tornadoapi.sdk;
 
 import io.tornadoapi.sdk.model.BulkJobRequest;
+import io.tornadoapi.sdk.model.CancelJobResponse;
 import io.tornadoapi.sdk.model.CreateJobResponse;
+import io.tornadoapi.sdk.model.InlineStorage;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
+import java.net.InetAddress;
 import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ErrorsAndRetriesTest {
@@ -193,6 +205,18 @@ class ErrorsAndRetriesTest {
     }
 
     @Test
+    void jobCreationIsNotResentAfterAGatewayErrorEvenWithRetryAdvice() {
+        server.reply(504, "{\"error\":\"gateway timeout\"}", Map.of("Retry-After", "1"));
+        server.reply(201, "{\"job_id\":\"duplicate\"}");
+
+        // The gateway gave up waiting: the API may have created the job.
+        ServerException e = assertThrows(ServerException.class, () -> client.createJob("https://youtube.com/watch?v=x"));
+
+        assertEquals(Duration.ofSeconds(1), e.getRetryAfter());
+        assertEquals(1, server.requests().size());
+    }
+
+    @Test
     void readsAreRetriedOn5xxWithoutRetryAdvice() {
         server.reply(500, "{\"error\":\"Database query failed\"}");
         server.reply(200, "{\"jobs\":[],\"total\":0}");
@@ -249,6 +273,99 @@ class ErrorsAndRetriesTest {
         assertEquals(1, server.requests().size());
     }
 
+    // ----- requests that an earlier attempt may have carried out --------------------------------
+
+    private static final String ALREADY_FINISHED = "{\"error\":\"Job cannot be cancelled (already finished)\"}";
+
+    @Test
+    void cancelWhoseAnswerStalledIsRecognizedAsDone() {
+        TornadoClient fast = server.clientBuilder(ticker).requestTimeout(Duration.ofMillis(500)).build();
+        server.replyCut(200, 5000);
+        server.reply(400, ALREADY_FINISHED);
+        server.reply(200, "{\"id\":\"j\",\"status\":\"Cancelled\"}");
+
+        CancelJobResponse cancelled = fast.cancelJob("j");
+
+        assertEquals("j", cancelled.jobId());
+        assertEquals("cancelled", cancelled.status());
+        assertEquals(List.of("DELETE", "DELETE", "GET"), methods());
+    }
+
+    @Test
+    void cancelAfterAnAmbiguousFailureStillReportsAJobThatEndedAnotherWay() {
+        server.reply(502, "");
+        server.reply(400, ALREADY_FINISHED);
+        server.reply(200, "{\"id\":\"j\",\"status\":\"Completed\"}");
+
+        BadRequestException e = assertThrows(BadRequestException.class, () -> client.cancelJob("j"));
+
+        assertEquals("Job cannot be cancelled (already finished)", e.getErrorCode());
+        assertEquals(List.of("DELETE", "DELETE", "GET"), methods());
+    }
+
+    @Test
+    void cancelRefusalIsThrownWhenTheJobCannotBeRead() {
+        server.reply(502, "");
+        server.reply(400, ALREADY_FINISHED);
+        server.reply(404, "null");
+
+        assertThrows(BadRequestException.class, () -> client.cancelJob("j"));
+    }
+
+    @Test
+    void cancelRefusedWithoutAnAmbiguousFailureIsNotReadAgain() {
+        server.reply(429, "", Map.of("Retry-After", "1"));
+        server.reply(400, ALREADY_FINISHED);
+
+        assertThrows(BadRequestException.class, () -> client.cancelJob("j"));
+
+        assertEquals(List.of("DELETE", "DELETE"), methods());
+    }
+
+    @Test
+    void deleteFileReportsTheFirstFailureInsteadOfAMissingFile() {
+        String noFile = "{\"error\":\"Job has no file to delete\"}";
+        server.reply(504, "{\"error\":\"Storage delete timed out\"}").reply(400, noFile);
+        server.replyCut(200, 0).reply(400, noFile);
+        server.reply(400, noFile);
+        InlineStorage storage = InlineStorage.s3("https://s3.example.com", "bucket", "auto", "AK", "SK");
+
+        assertEquals(504, assertThrows(ServerException.class, () -> client.deleteJobFile("j")).getStatusCode());
+        assertThrows(TornadoConnectionException.class, () -> client.deleteJobFile("j", storage));
+        assertThrows(BadRequestException.class, () -> client.deleteJobFile("j"));
+        assertEquals(5, server.requests().size());
+    }
+
+    @Test
+    void confirmedCreationIsNeverResentAndSaysThatTheIdIsLost() {
+        TornadoClient fast = server.clientBuilder(ticker).requestTimeout(Duration.ofMillis(500)).build();
+        server.replyCut(201, 0).replyCut(201, 5000).reply(201, "<html>");
+
+        TornadoException cut = assertThrows(TornadoConnectionException.class, () -> fast.createJob("https://youtube.com/watch?v=x"));
+        TornadoException stalled = assertThrows(TornadoTimeoutException.class, () -> fast.retryJob("j"));
+        TornadoException unreadable = assertThrows(TornadoException.class, () -> fast.createBulkJobs(
+                BulkJobRequest.builder().addJob("https://youtube.com/watch?v=y").build()));
+
+        for (TornadoException e : List.of(cut, stalled, unreadable)) {
+            assertTrue(e.getMessage().contains("was created but its ID was lost"), e.getMessage());
+        }
+        assertEquals(3, server.requests().size());
+    }
+
+    @Test
+    void creationWithoutAnAnswerDoesNotClaimThatTheJobExists() {
+        server.replyCut(502, 0);
+
+        TornadoException e = assertThrows(TornadoConnectionException.class, () -> client.createJob("https://youtube.com/watch?v=x"));
+
+        assertFalse(e.getMessage().contains("was created"), e.getMessage());
+        assertEquals(1, server.requests().size());
+    }
+
+    private List<String> methods() {
+        return server.requests().stream().map(MockServer.Recorded::method).toList();
+    }
+
     // ----- network errors and timeouts --------------------------------------------------------
 
     @Test
@@ -279,6 +396,51 @@ class ErrorsAndRetriesTest {
         TornadoTimeoutException e = assertThrows(TornadoTimeoutException.class, () -> fast.getJob("j"));
 
         assertTrue(e.getMessage().contains("timed out"), e.getMessage());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{\"id\":"})
+    void requestTimeoutCoversAResponseThatStalls(String received) throws Exception {
+        CountDownLatch closedByClient = new CountDownLatch(1);
+        try (ServerSocket stalling = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            Thread serving = new Thread(() -> {
+                try (Socket s = stalling.accept()) {
+                    s.getInputStream().read();
+                    s.getOutputStream().write(received.getBytes(StandardCharsets.US_ASCII));
+                    s.getOutputStream().flush();
+                    while (s.getInputStream().read() != -1) {
+                        // drain the request until the client closes the connection
+                    }
+                } catch (IOException ignored) {
+                    // a reset is a close too
+                }
+                closedByClient.countDown();
+            });
+            serving.setDaemon(true);
+            serving.start();
+            TornadoClient fast = TornadoClient.builder().apiKey(MockServer.TEST_KEY)
+                    .baseUrl("http://127.0.0.1:" + stalling.getLocalPort())
+                    .requestTimeout(Duration.ofMillis(300)).maxRetries(0).ticker(ticker).build();
+
+            TornadoTimeoutException e = assertTimeoutPreemptively(Duration.ofSeconds(5),
+                    () -> assertThrows(TornadoTimeoutException.class, () -> fast.getJob("j")));
+
+            assertTrue(e.getMessage().contains("timed out"), e.getMessage());
+            assertTrue(closedByClient.await(5, TimeUnit.SECONDS), "the stalled connection must be closed");
+        }
+    }
+
+    @Test
+    void interruptionStopsARequestAndKeepsTheInterruptFlag() {
+        server.reply(200, "{\"id\":\"j\",\"status\":\"Pending\"}", Map.of(), 3000);
+        Thread.currentThread().interrupt();
+        try {
+            assertThrows(TornadoException.class, () -> client.getJob("j"));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        assertTrue(ticker.sleeps().isEmpty());
     }
 
     @Test

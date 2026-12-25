@@ -12,7 +12,7 @@ Java 17 or later, standard `java.net.http.HttpClient`, one dependency (Jackson f
 Build the SDK from source and install it into your local Maven repository (`~/.m2`):
 
 ```bash
-git clone --branch v0.1.0 https://github.com/Velys-Software/tornado-java-sdk.git
+git clone --branch v0.2.0 https://github.com/Velys-Software/tornado-java-sdk.git
 cd tornado-java-sdk
 mvn install
 ```
@@ -23,7 +23,7 @@ Then declare the dependency. Maven resolves it from your local repository:
 <dependency>
   <groupId>io.tornadoapi</groupId>
   <artifactId>tornado-sdk</artifactId>
-  <version>0.1.0</version>
+  <version>0.2.0</version>
 </dependency>
 ```
 
@@ -35,7 +35,7 @@ repositories {
     mavenCentral() // for Jackson
 }
 dependencies {
-    implementation("io.tornadoapi:tornado-sdk:0.1.0")
+    implementation("io.tornadoapi:tornado-sdk:0.2.0")
 }
 ```
 
@@ -77,22 +77,32 @@ switch (job.status()) {
 }
 ```
 
-The default is one request every 3 seconds for at most 30 minutes. When the maximum wait is reached, `TornadoWaitTimeoutException` is thrown with the last job seen; the job is **not** cancelled and keeps running on the server. Long videos can take a while: keep polling or use a webhook rather than cancelling and resubmitting, since a job cancelled while downloading is billed for the data already downloaded.
+The default is one request every 3 seconds for at most 30 minutes. The maximum wait also bounds the requests and their retries; only the last request can pass it, by 1 second at most. When it is reached, `TornadoWaitTimeoutException` is thrown with the last job seen (`null` if no request succeeded); the job is **not** cancelled and keeps running on the server. Long videos can take a while: keep polling or use a webhook rather than cancelling and resubmitting, since a job cancelled while downloading is billed for the data already downloaded.
+
+A `Completed` job can carry a notice, which is not an error. `job.contentNotice()` is set when the file does not start at the beginning of the video, because the first part of a live replay could not be retrieved; `estimatedStartSeconds()` tells where it starts. `job.reencodingNotice()` is set when a requested conversion was not applied; creation responses announce it too. The `job_completed` webhook carries both.
 
 ## Other operations
 
 ```java
-// Playlists, channels and Spotify shows create a batch
+// Playlists, channels and Spotify shows create a batch (large ones: see "Retries and timeouts")
 CreateJobResponse batch = tornado.createJob("https://open.spotify.com/show/7iQXmUT7XGuZSzAMjoNWlX");
 if (batch.isBatch()) {
     Batch progress = tornado.waitForBatch(batch.batchId(), WaitOptions.of(Duration.ofSeconds(10), Duration.ofHours(6)));
 }
 
-// Up to 100 jobs in one request, sharing the same options
-BulkJobResponse bulk = tornado.createBulkJobs(BulkJobRequest.builder()
-        .addJob("https://www.youtube.com/watch?v=VIDEO_ID", "first")
-        .addJob("https://www.youtube.com/watch?v=VIDEO_ID_2")
-        .folder("webinars").format("mp4").build());
+// Up to 100 jobs in one request, sharing the same options.
+// The API can accept only some of them: submit the rejected positions again.
+List<BulkJobItem> items = List.of(
+        BulkJobItem.of("https://www.youtube.com/watch?v=VIDEO_ID", "first"),
+        BulkJobItem.of("https://www.youtube.com/watch?v=VIDEO_ID_2"));
+List<String> jobIds = new ArrayList<>();
+for (int round = 0; round < 3 && !items.isEmpty(); round++) {
+    BulkJobResponse bulk = tornado.createBulkJobs(BulkJobRequest.builder()
+            .addJobs(items).folder("webinars").format("mp4").build());
+    jobIds.addAll(bulk.jobIds());
+    items = bulk.rejectedJobs().stream().map(items::get).toList();
+}
+// items now holds what was refused every time.
 
 // Several excerpts of one video, one job
 tornado.createJob(CreateJobRequest.builder(url).clips(Clip.of("00:00:10", "00:00:40"), Clip.of("90", "120")).build());
@@ -174,7 +184,7 @@ Every exception is unchecked and extends `TornadoException`.
 | `RateLimitException` | HTTP 429 |
 | `ServerException` | HTTP 5xx |
 | `TornadoApiException` | any other non-2xx status (base class of the above) |
-| `TornadoConnectionException` / `TornadoTimeoutException` | no HTTP response / request timeout |
+| `TornadoConnectionException` / `TornadoTimeoutException` | no complete HTTP response / request timeout |
 | `TornadoWaitTimeoutException` | `waitForJob` or `waitForBatch` reached its maximum wait |
 
 `TornadoApiException` exposes `getStatusCode()`, `getErrorCode()` (the `error` field: a stable code such as `rate_limit_exceeded`, or a sentence), `getApiMessage()` (the `message` field, or the plain-text body), `getBody()`, `getBodyJson()` and `getRetryAfter()`. Branch on the status first, then on the error code when the endpoint documents one.
@@ -193,13 +203,16 @@ try {
 
 - 429 and 5xx responses (except 501) are retried up to `maxRetries` times (default 3) with an increasing delay (500 ms, 1 s, 2 s... plus a little jitter).
 - When the response carries retry advice (`Retry-After` header, or `retry_after` in the JSON body), the SDK waits exactly that long. If the advice is longer than `maxRetryDelay` (default 60 s), the SDK does not shorten it: it throws, and `getRetryAfter()` tells you when to come back.
-- Requests that create jobs (`createJob`, `createBulkJobs`, `retryJob`) are retried on 429, but on 5xx only when the server sent retry advice, and never after a network error: the documentation warns that a failed admission can follow a write that did happen. On such an error, list your jobs before submitting again.
-- Read requests are also retried after network errors.
+- Requests that create jobs (`createJob`, `createBulkJobs`, `retryJob`) are retried on 429, but on 5xx only for a 503 that carries retry advice, and never after a network error: the documentation warns that a failed admission can follow a write that did happen. On such an error, list your jobs before submitting again.
+- When the API confirmed a creation (2xx) but the rest of its answer was lost, the exception message says that the job was created and its ID lost.
+- Every other request is also retried after a network error or a timeout: reads, `cancelJob`, `deleteJobFile`, `renameBatchJobs` and `startBatch`. The lost attempt may have done the work, so when the retry gets a 400, `cancelJob` reads the job and returns normally if it is `Cancelled`, and `deleteJobFile` throws the first failure instead of that 400.
+
+Creating the batch of a large playlist, channel or show can take minutes, because the API lists every video before it answers. Use a client with a longer `requestTimeout` for these URLs. Beyond about 2 minutes, a gateway can answer 5xx while the batch is still created. After a timeout or a 5xx, look for the batch before sending the URL again, or you may create and pay for a second one: the jobs of `listJobs(...)` carry the `batchId()` they belong to.
 
 ```java
 TornadoClient tornado = TornadoClient.builder()
         .apiKey(System.getenv("TORNADO_API_KEY"))
-        .requestTimeout(Duration.ofSeconds(90))   // per HTTP request, default 60 s
+        .requestTimeout(Duration.ofSeconds(90))   // per HTTP request, body included, default 60 s
         .connectTimeout(Duration.ofSeconds(5))    // default 10 s
         .maxRetries(5)                            // default 3, 0 disables retries
         .initialRetryDelay(Duration.ofSeconds(1)) // default 500 ms
@@ -207,14 +220,14 @@ TornadoClient tornado = TornadoClient.builder()
         .build();
 ```
 
-You can pass your own `java.net.http.HttpClient` with `.httpClient(...)` (proxy, executor); configure it not to follow redirects.
+You can pass your own `java.net.http.HttpClient` with `.httpClient(...)` (proxy, executor). `build()` throws `IllegalArgumentException` if it follows redirects: keep the JDK default, `HttpClient.Redirect.NEVER`.
 
 ## Security
 
 - The API key is sent only in the `x-api-key` header. It never appears in `toString()`, exception messages or exception bodies (an echo by the server is replaced with `[REDACTED]`). The SDK writes no logs.
 - `CreateJobRequest.toString()` and `InlineStorage.toString()` never print cookies or storage credentials.
 - Redirects are not followed, so the key is never replayed to another host.
-- Every request carries `User-Agent: tornado-sdk-java/0.1.0`.
+- Every request carries `User-Agent: tornado-sdk-java/0.2.0`.
 
 ## Kotlin
 

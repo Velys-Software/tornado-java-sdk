@@ -76,6 +76,8 @@ class TornadoWebhooksTest {
                 + "\"url\":\"https://youtube.com/watch?v=x\",\"key\":\"videos/my-video.mp4\","
                 + "\"s3_url\":\"https://my-bucket.s3.amazonaws.com/videos/my-video.mp4?X-Amz-Signature=x\","
                 + "\"folder\":\"my-folder\",\"title\":\"My Video Title\",\"release_date\":\"2026-01-19T06:00:00Z\","
+                + "\"channel\":\"My Channel\",\"reencoding_notice\":\"paid plan\","
+                + "\"content_notice\":{\"code\":\"beginning_unavailable\",\"estimated_start_seconds\":1764.0},"
                 + "\"subtitle_key\":null,\"subtitle_url\":null,"
                 + "\"clip_files\":[{\"clip_start\":\"0\",\"clip_end\":\"10\",\"s3_key\":\"k\",\"s3_url\":\"u\",\"file_size\":5}]}";
 
@@ -86,6 +88,9 @@ class TornadoWebhooksTest {
         assertEquals("videos/my-video.mp4", event.key());
         assertEquals("my-folder", event.folder());
         assertNull(event.subtitleUrl());
+        assertEquals("My Channel", event.channel());
+        assertEquals("paid plan", event.reencodingNotice());
+        assertEquals(1764.0, event.contentNotice().estimatedStartSeconds());
         assertEquals(1, event.clipFiles().size());
         assertFalse(event.isOrganizationEvent());
     }
@@ -120,6 +125,15 @@ class TornadoWebhooksTest {
 
         WebhookEvent future = TornadoWebhooks.parseEvent("{\"type\":\"job_teleported\",\"job_id\":\"j\"}");
         assertEquals(WebhookEventType.UNKNOWN, future.eventType());
+    }
+
+    @Test
+    void rejectsATimestampWhoseDistanceOverflows() {
+        Instant now = Instant.ofEpochSecond(1_700_000_000L);
+        for (long t : new long[] {now.getEpochSecond() + Long.MIN_VALUE, Long.MIN_VALUE, Long.MAX_VALUE}) {
+            assertThrows(WebhookVerificationException.class, () -> TornadoWebhooks.parseSignature(
+                    "t=" + t + ",v1=00ff", Duration.ofMinutes(5), now), "t=" + t);
+        }
     }
 
     @Test

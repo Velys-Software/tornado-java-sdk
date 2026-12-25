@@ -81,8 +81,11 @@ public record WebhookSignature(long timestamp, List<String> signatures) {
     public boolean isWithinTolerance(Duration tolerance, Instant now) {
         Objects.requireNonNull(tolerance, "tolerance");
         Objects.requireNonNull(now, "now");
-        long skew = Math.abs(now.getEpochSecond() - timestamp);
-        return skew <= tolerance.getSeconds();
+        try {
+            return Math.abs(Math.subtractExact(now.getEpochSecond(), timestamp)) <= tolerance.getSeconds();
+        } catch (ArithmeticException e) {
+            return false;
+        }
     }
 
     /**

@@ -2,8 +2,11 @@ package io.tornadoapi.sdk;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.tornadoapi.sdk.model.BatchStatus;
+import io.tornadoapi.sdk.model.BulkJobRequest;
 import io.tornadoapi.sdk.model.CancelJobResponse;
 import io.tornadoapi.sdk.model.Clip;
+import io.tornadoapi.sdk.model.ContentNotice;
 import io.tornadoapi.sdk.model.CreateJobRequest;
 import io.tornadoapi.sdk.model.CreateJobResponse;
 import io.tornadoapi.sdk.model.DeleteFileResponse;
@@ -17,15 +20,20 @@ import io.tornadoapi.sdk.model.StorageProvider;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class JobsTest {
@@ -78,7 +86,7 @@ class JobsTest {
         assertEquals("POST", req.method());
         assertEquals("/jobs", req.path());
         assertEquals(MockServer.TEST_KEY, req.header("x-api-key"));
-        assertEquals("tornado-sdk-java/0.1.0", req.header("User-Agent"));
+        assertEquals(TornadoClient.USER_AGENT, req.header("User-Agent"));
         assertEquals("application/json", req.header("Content-Type"));
 
         JsonNode body = JSON.readTree(req.body());
@@ -207,6 +215,37 @@ class JobsTest {
         assertEquals("videos/a.mp4", job.clipFiles().get(0).s3Key());
         assertNull(job.subtitleUrl());
         assertNull(job.failure());
+    }
+
+    @Test
+    void getJobParsesNoticesAndWebhookDelivery() {
+        server.reply(200, "{\"id\":\"j\",\"status\":\"Completed\",\"reencoding_notice\":\"paid plan\","
+                + "\"content_notice\":{\"code\":\"beginning_unavailable\",\"message\":\"The file starts later.\","
+                + "\"estimated_start_seconds\":33037.998,\"first_served_segment\":16519,\"delivered_seconds\":9862.002,"
+                + "\"source_duration_seconds\":42900},\"webhook_status\":\"failed\",\"webhook_attempts\":3,"
+                + "\"webhook_last_error\":\"HTTP 500\"}");
+
+        Job job = client.getJob("j");
+
+        assertEquals(new ContentNotice("beginning_unavailable", "The file starts later.", 33037.998, 16519L, 9862.002, 42900L),
+                job.contentNotice());
+        assertEquals("paid plan", job.reencodingNotice());
+        assertEquals(3, job.webhookAttempts());
+        assertEquals("HTTP 500", job.webhookLastError());
+    }
+
+    @Test
+    void creationResponsesCarryTheReencodingNotice() {
+        server.reply(201, "{\"job_id\":\"j\",\"reencoding_notice\":\"single\"}");
+        server.reply(201, "{\"batch_id\":\"b\",\"video_jobs\":[\"j\"],\"reencoding_notice\":\"batch\"}");
+        server.reply(201, "{\"batch_id\":\"b\",\"total_jobs\":1,\"job_ids\":[\"j\"],\"reencoding_notice\":\"bulk\"}");
+        server.reply(201, "{\"job_id\":\"j2\",\"original_job_id\":\"j\",\"reencoding_notice\":\"retry\"}");
+
+        assertEquals("single", client.createJob("https://youtube.com/watch?v=x").reencodingNotice());
+        assertEquals("batch", client.createJob("https://youtube.com/playlist?list=PLx").reencodingNotice());
+        assertEquals("bulk", client.createBulkJobs(
+                BulkJobRequest.builder().addJob("https://youtube.com/watch?v=x").build()).reencodingNotice());
+        assertEquals("retry", client.retryJob("j").reencodingNotice());
     }
 
     @Test
@@ -370,6 +409,86 @@ class JobsTest {
         assertEquals(4, server.requests().size());
         assertEquals(List.of(Duration.ofSeconds(1), Duration.ofSeconds(1), Duration.ofMillis(500)), ticker.sleeps());
         assertTrue(server.requests().stream().allMatch(r -> r.method().equals("GET")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"job", "batch"})
+    void waitDoesNotOutliveItsTimeoutOnRetries(String kind) {
+        server.reply(200, "{\"id\":\"x\",\"status\":\"" + (kind.equals("job") ? "Processing" : "processing") + "\"}");
+        for (int i = 0; i < 4; i++) {
+            server.reply(503, "{\"error\":\"unavailable\",\"retry_after\":30}");
+        }
+
+        TornadoWaitTimeoutException e = assertThrows(TornadoWaitTimeoutException.class,
+                () -> waitFor(kind, client, WaitOptions.of(Duration.ofSeconds(1), Duration.ofSeconds(5))));
+
+        if (kind.equals("job")) {
+            assertEquals(JobStatus.PROCESSING, e.getLastJob().status());
+        } else {
+            assertEquals(BatchStatus.PROCESSING, e.getLastBatch().status());
+        }
+        assertInstanceOf(ServerException.class, e.getCause());
+        assertEquals(List.of(Duration.ofSeconds(1), Duration.ofSeconds(4)), ticker.sleeps());
+        assertEquals(2, server.requests().size());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"job", "batch"})
+    void waitDoesNotOutliveItsTimeoutOnAResponseThatStalls(String kind) {
+        server.replyCut(200, 10_000);
+        TornadoClient realClock = server.clientBuilder(ticker).ticker(Ticker.SYSTEM)
+                .requestTimeout(Duration.ofSeconds(5)).build();
+
+        TornadoWaitTimeoutException e = assertTimeoutPreemptively(Duration.ofSeconds(2),
+                () -> assertThrows(TornadoWaitTimeoutException.class,
+                        () -> waitFor(kind, realClock, WaitOptions.of(Duration.ofMillis(50), Duration.ofMillis(300)))));
+
+        assertInstanceOf(TornadoTimeoutException.class, e.getCause());
+        assertEquals(1, server.requests().size());
+    }
+
+    @Test
+    void lastReadOfAWaitHasTimeToFinish() {
+        server.reply(200, "{\"id\":\"j\",\"status\":\"Completed\"}", Map.of(), 300);
+        TornadoClient realClock = server.clientBuilder(ticker).ticker(Ticker.SYSTEM).build();
+
+        assertTrue(realClock.waitForJob("j", WaitOptions.of(Duration.ofMillis(10), Duration.ofMillis(10))).isCompleted());
+    }
+
+    private static void waitFor(String kind, TornadoClient client, WaitOptions options) {
+        if (kind.equals("job")) {
+            client.waitForJob("x", options);
+        } else {
+            client.waitForBatch("x", options);
+        }
+    }
+
+    @Test
+    void waitTimeoutBeforeAnyAnswerHasNoLastState() {
+        server.reply(503, "", Map.of("Retry-After", "30"));
+        server.reply(503, "", Map.of("Retry-After", "30"));
+        WaitOptions options = WaitOptions.of(Duration.ofSeconds(1), Duration.ofSeconds(5));
+
+        TornadoWaitTimeoutException job = assertThrows(TornadoWaitTimeoutException.class, () -> client.waitForJob("j", options));
+        TornadoWaitTimeoutException batch = assertThrows(TornadoWaitTimeoutException.class, () -> client.waitForBatch("b", options));
+
+        assertEquals("Job j did not finish within PT5S (last status: unknown)", job.getMessage());
+        assertNull(job.getLastJob());
+        assertEquals("Batch b did not finish within PT5S (last status: unknown)", batch.getMessage());
+        assertNull(batch.getLastBatch());
+    }
+
+    @Test
+    void waitWithAPracticallyInfiniteTimeout() {
+        WaitOptions forever = WaitOptions.of(Duration.ofSeconds(2), Duration.ofSeconds(Long.MAX_VALUE));
+        server.reply(200, "{\"id\":\"j\",\"status\":\"Processing\"}");
+        server.reply(200, "{\"id\":\"j\",\"status\":\"Completed\"}");
+        server.reply(200, "{\"id\":\"b\",\"status\":\"processing\",\"total_episodes\":2}");
+        server.reply(200, "{\"id\":\"b\",\"status\":\"completed\",\"total_episodes\":2}");
+
+        assertEquals(JobStatus.COMPLETED, client.waitForJob("j", forever).status());
+        assertTrue(client.waitForBatch("b", forever).isDone());
+        assertEquals(List.of(Duration.ofSeconds(2), Duration.ofSeconds(2)), ticker.sleeps());
     }
 
     @Test

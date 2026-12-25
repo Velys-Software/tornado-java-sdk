@@ -28,7 +28,8 @@ final class MockServer implements AutoCloseable {
     /** Fake key used by tests: not a real credential. */
     static final String TEST_KEY = "tk_test_SDKJAVA_not_a_real_key_42";
 
-    record Reply(int status, String body, Map<String, String> headers, long delayMillis) {
+    /** {@code delayMillis} comes before the reply or, when {@code cut}, between its partial body and the closing. */
+    record Reply(int status, String body, Map<String, String> headers, long delayMillis, boolean cut) {
     }
 
     record Recorded(String method, String path, String rawQuery, Map<String, List<String>> headers, String body) {
@@ -71,7 +72,13 @@ final class MockServer implements AutoCloseable {
     }
 
     synchronized MockServer reply(int status, String body, Map<String, String> headers, long delayMillis) {
-        replies.addLast(new Reply(status, body, headers, delayMillis));
+        replies.addLast(new Reply(status, body, headers, delayMillis, false));
+        return this;
+    }
+
+    /** Sends the status and the start of a body, stays silent for {@code stallMillis}, then closes the connection. */
+    synchronized MockServer replyCut(int status, long stallMillis) {
+        replies.addLast(new Reply(status, "{\"id\":", Map.of(), stallMillis, true));
         return this;
     }
 
@@ -119,15 +126,10 @@ final class MockServer implements AutoCloseable {
 
         Reply reply = nextReply();
         if (reply == null) {
-            reply = new Reply(599, "{\"error\":\"no scripted reply\"}", Map.of(), 0);
+            reply = new Reply(599, "{\"error\":\"no scripted reply\"}", Map.of(), 0, false);
         }
-        if (reply.delayMillis() > 0) {
-            try {
-                Thread.sleep(reply.delayMillis());
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
-            }
+        if (!reply.cut() && !pause(reply.delayMillis())) {
+            return;
         }
         Map<String, String> out = new LinkedHashMap<>();
         if (reply.body() != null && !reply.body().isEmpty()) {
@@ -136,11 +138,29 @@ final class MockServer implements AutoCloseable {
         out.putAll(reply.headers());
         out.forEach((k, v) -> exchange.getResponseHeaders().add(k, v));
         byte[] body = reply.body() == null ? new byte[0] : reply.body().getBytes(StandardCharsets.UTF_8);
+        if (reply.cut()) {
+            exchange.sendResponseHeaders(reply.status(), body.length + 100);
+            exchange.getResponseBody().write(body);
+            exchange.getResponseBody().flush();
+            pause(reply.delayMillis());
+            return;
+        }
         exchange.sendResponseHeaders(reply.status(), body.length == 0 ? -1 : body.length);
         if (body.length > 0) {
             try (OutputStream os = exchange.getResponseBody()) {
                 os.write(body);
             }
+        }
+    }
+
+    /** {@code false} when the server closes meanwhile. */
+    private static boolean pause(long millis) {
+        try {
+            Thread.sleep(millis);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
         }
     }
 
