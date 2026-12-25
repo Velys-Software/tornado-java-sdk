@@ -50,7 +50,7 @@ import java.util.List;
  * @param queueWaitMs           time spent in the queue
  * @param nativeVideoCodec      source video codec, for example {@code avc1}
  * @param nativeAudioCodec      source audio codec, for example {@code mp4a}
- * @param downloadStrategy      {@code native}, {@code ytdlp} or {@code cascade}
+ * @param downloadStrategy      download path that delivered the file: {@code primary}, {@code primary_alt}, {@code fallback_1}, {@code fallback_2}, {@code fallback_3} or {@code other}
  * @param cascadeTotalAttempts  total download attempts across strategies
  * @param downloadRetries       download retries
  * @param uploadRetries         upload retries

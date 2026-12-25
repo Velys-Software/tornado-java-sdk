@@ -47,6 +47,18 @@ class BatchAndMetadataTest {
     }
 
     @Test
+    void bulkReportsRejectedItems() throws Exception {
+        server.reply(201, "{\"batch_id\":\"b\",\"total_jobs\":1,\"job_ids\":[\"1\"],\"rejected_jobs\":[1]}");
+
+        BulkJobResponse r = client.createBulkJobs(BulkJobRequest.builder()
+                .addJob("https://youtube.com/watch?v=video1")
+                .addJob("https://youtube.com/watch?v=video2")
+                .build());
+
+        assertEquals(List.of(1), r.rejectedJobs());
+    }
+
+    @Test
     void bulkSendsItemsAndSharedOptions() throws Exception {
         server.reply(201, "{\"batch_id\":\"b\",\"total_jobs\":3,\"job_ids\":[\"1\",\"2\",\"3\"]}");
 
@@ -65,6 +77,7 @@ class BatchAndMetadataTest {
         assertEquals("b", r.batchId());
         assertEquals(3, r.totalJobs());
         assertEquals(List.of("1", "2", "3"), r.jobIds());
+        assertEquals(List.of(), r.rejectedJobs());
 
         MockServer.Recorded req = server.lastRequest();
         assertEquals("POST", req.method());
