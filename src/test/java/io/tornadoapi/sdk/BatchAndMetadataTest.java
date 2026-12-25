@@ -19,6 +19,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -44,6 +45,27 @@ class BatchAndMetadataTest {
     @AfterEach
     void tearDown() {
         server.close();
+    }
+
+    /** The loop of the README. */
+    @Test
+    void rejectedBulkItemsCanBeSubmittedAgain() throws Exception {
+        server.reply(201, "{\"batch_id\":\"b\",\"total_jobs\":1,\"job_ids\":[\"1\"],\"rejected_jobs\":[1]}");
+        server.reply(201, "{\"batch_id\":\"c\",\"total_jobs\":1,\"job_ids\":[\"2\"]}");
+        List<BulkJobItem> items = List.of(BulkJobItem.of("https://youtube.com/watch?v=video1", "first"),
+                BulkJobItem.of("https://youtube.com/watch?v=video2"));
+
+        List<String> jobIds = new ArrayList<>();
+        for (int round = 0; round < 3 && !items.isEmpty(); round++) {
+            BulkJobResponse bulk = client.createBulkJobs(BulkJobRequest.builder().addJobs(items).build());
+            jobIds.addAll(bulk.jobIds());
+            items = bulk.rejectedJobs().stream().map(items::get).toList();
+        }
+
+        assertEquals(List.of("1", "2"), jobIds);
+        assertEquals("https://youtube.com/watch?v=video2",
+                JSON.readTree(server.lastRequest().body()).get("jobs").get(0).get("url").asText());
+        assertEquals(2, server.requests().size());
     }
 
     @Test

@@ -6,9 +6,12 @@ import io.tornadoapi.sdk.model.StorageProvider;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.net.http.HttpClient;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -94,6 +97,26 @@ class SecretHandlingTest {
         assertTrue(server.requests().isEmpty());
     }
 
+    @ParameterizedTest
+    @EnumSource(value = HttpClient.Redirect.class, names = "NEVER", mode = EnumSource.Mode.EXCLUDE)
+    void httpClientThatFollowsRedirectsIsRefused(HttpClient.Redirect policy) {
+        TornadoClient.Builder builder = server.clientBuilder(ticker)
+                .httpClient(HttpClient.newBuilder().followRedirects(policy).build());
+
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, builder::build);
+
+        assertTrue(e.getMessage().contains("Redirect.NEVER"), e.getMessage());
+    }
+
+    @Test
+    void httpClientThatDoesNotFollowRedirectsIsUsed() {
+        server.reply(302, "", Map.of("Location", server.baseUrl() + "/elsewhere"));
+        TornadoClient custom = server.clientBuilder(ticker).httpClient(HttpClient.newHttpClient()).build();
+
+        assertEquals(302, assertThrows(TornadoApiException.class, custom::getUsage).getStatusCode());
+        assertEquals(1, server.requests().size());
+    }
+
     @Test
     void keyIsOnlySentInTheApiKeyHeader() {
         server.reply(200, "{\"client_name\":\"x\",\"usage_count\":0,\"storage_usage_gb\":0.0}");
@@ -118,8 +141,7 @@ class SecretHandlingTest {
 
         client.getUsage();
 
-        assertEquals("tornado-sdk-java/0.1.0", server.lastRequest().header("User-Agent"));
-        assertEquals(TornadoClient.USER_AGENT, server.lastRequest().header("User-Agent"));
+        assertEquals("tornado-sdk-java/" + TornadoClient.VERSION, server.lastRequest().header("User-Agent"));
         assertEquals("application/json", server.lastRequest().header("Accept"));
     }
 

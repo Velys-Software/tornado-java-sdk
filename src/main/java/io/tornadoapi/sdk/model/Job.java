@@ -75,6 +75,9 @@ import java.util.List;
  * @param maxDuration           echoed request option (seconds)
  * @param waitForVideo          echoed request option
  * @param enableProgressWebhook echoed request option
+ * @param contentNotice         set when the file of a completed job does not start at the beginning of the video, otherwise {@code null}
+ * @param webhookAttempts       number of webhook delivery attempts
+ * @param webhookLastError      last webhook delivery error
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
 public record Job(
@@ -140,13 +143,41 @@ public record Job(
         @JsonProperty("live_from_start") Boolean liveFromStart,
         @JsonProperty("max_duration") Long maxDuration,
         @JsonProperty("wait_for_video") Boolean waitForVideo,
-        @JsonProperty("enable_progress_webhook") Boolean enableProgressWebhook) {
+        @JsonProperty("enable_progress_webhook") Boolean enableProgressWebhook,
+        @JsonProperty("content_notice") ContentNotice contentNotice,
+        @JsonProperty("webhook_attempts") Integer webhookAttempts,
+        @JsonProperty("webhook_last_error") String webhookLastError) {
 
     public Job {
         if (status == null) {
             status = JobStatus.UNKNOWN;
         }
         clipFiles = ModelLists.copy(clipFiles);
+    }
+
+    /** The components of version 0.1.0: the later ones are {@code null}. */
+    public Job(String id, String url, JobStatus status, String step, String s3Url, String s3Key, String subtitleUrl,
+            String thumbnailUrl, List<ClipFile> clipFiles, String error, String errorType, String failureKind,
+            Failure failure, String reencodingNotice, String title, String description, String releaseDate,
+            String folder, String batchId, String requestedQuality, String actualQuality, Long fileSize,
+            Double downloadSpeedMbps, Double uploadSpeedMbps, Long extractDurationMs, Long downloadDurationMs,
+            Long muxDurationMs, Long uploadDurationMs, Long totalDurationMs, Long precheckDurationMs, Long ioWaitMs,
+            Long cpuWaitMs, Long uploadWaitMs, Long subtitleDurationMs, Long fileMoveMs, Long queueWaitMs,
+            String nativeVideoCodec, String nativeAudioCodec, String downloadStrategy, Integer cascadeTotalAttempts,
+            Integer downloadRetries, Integer uploadRetries, String webhookStatus, Long createdAt, Long finishedAt,
+            String format, String videoCodec, String audioCodec, String audioBitrate, Integer videoQuality,
+            String filename, Boolean audioOnly, Boolean downloadSubtitles, Boolean downloadThumbnail,
+            String qualityPreset, String maxResolution, String clipStart, String clipEnd, Boolean liveRecording,
+            Boolean liveFromStart, Long maxDuration, Boolean waitForVideo, Boolean enableProgressWebhook) {
+        this(id, url, status, step, s3Url, s3Key, subtitleUrl, thumbnailUrl, clipFiles, error, errorType, failureKind,
+                failure, reencodingNotice, title, description, releaseDate, folder, batchId, requestedQuality,
+                actualQuality, fileSize, downloadSpeedMbps, uploadSpeedMbps, extractDurationMs, downloadDurationMs,
+                muxDurationMs, uploadDurationMs, totalDurationMs, precheckDurationMs, ioWaitMs, cpuWaitMs,
+                uploadWaitMs, subtitleDurationMs, fileMoveMs, queueWaitMs, nativeVideoCodec, nativeAudioCodec,
+                downloadStrategy, cascadeTotalAttempts, downloadRetries, uploadRetries, webhookStatus, createdAt,
+                finishedAt, format, videoCodec, audioCodec, audioBitrate, videoQuality, filename, audioOnly,
+                downloadSubtitles, downloadThumbnail, qualityPreset, maxResolution, clipStart, clipEnd, liveRecording,
+                liveFromStart, maxDuration, waitForVideo, enableProgressWebhook, null, null, null);
     }
 
     /** {@code true} when the status is final (Completed, Failed, Warning, Skipped, Cancelled, CancelledByAdmin). */

@@ -18,19 +18,19 @@ Relevés sur `main` le 2026-12-05. Univers : `live` actif, `leftover` résiduel,
 
 | Concept | Ce que c'est | Univers | Source |
 |---|---|---|---|
-| client | Point d'entrée : clé API, URL de base, délais | live | `src/main/java/io/tornadoapi/sdk/TornadoClient.java:78` |
-| client-options | Options de construction (URL, délai, nouvelles tentatives) | live | `src/main/java/io/tornadoapi/sdk/TornadoClient.java:655`, `:704`, `:722` |
-| create-job | Création d'un job et ses options (format, résolution, découpe, live, destination) | live | `src/main/java/io/tornadoapi/sdk/TornadoClient.java:136`, `src/main/java/io/tornadoapi/sdk/model/CreateJobRequest.java:27`, `src/main/java/io/tornadoapi/sdk/model/JobOptionsBuilder.java:15` |
-| job | Job renvoyé par l'API, avec son statut et ses fichiers | live | `src/main/java/io/tornadoapi/sdk/model/Job.java:80`, `src/main/java/io/tornadoapi/sdk/TornadoClient.java:147` |
+| client | Point d'entrée : clé API, URL de base, délais | live | `src/main/java/io/tornadoapi/sdk/TornadoClient.java:85` |
+| client-options | Options de construction (URL, délai, nouvelles tentatives) | live | `src/main/java/io/tornadoapi/sdk/TornadoClient.java:724`, `:773`, `:791` |
+| create-job | Création d'un job et ses options (format, résolution, découpe, live, destination) | live | `src/main/java/io/tornadoapi/sdk/TornadoClient.java:152`, `src/main/java/io/tornadoapi/sdk/model/CreateJobRequest.java:27`, `src/main/java/io/tornadoapi/sdk/model/JobOptionsBuilder.java:15` |
+| job | Job renvoyé par l'API, avec son statut et ses fichiers | live | `src/main/java/io/tornadoapi/sdk/model/Job.java:83`, `src/main/java/io/tornadoapi/sdk/TornadoClient.java:163` |
 | job-status | Statuts d'un job et statuts terminaux | live | `src/main/java/io/tornadoapi/sdk/model/JobStatus.java:12` |
-| wait | Attente d'un job ou d'un lot jusqu'à un statut terminal | live | `src/main/java/io/tornadoapi/sdk/WaitOptions.java:12`, `src/main/java/io/tornadoapi/sdk/TornadoClient.java:214`, `:292` |
-| bulk | Création de plusieurs jobs en une requête | live | `src/main/java/io/tornadoapi/sdk/TornadoClient.java:247`, `src/main/java/io/tornadoapi/sdk/model/BulkJobRequest.java:26` |
-| batch | Lot : lecture, renommage, démarrage | live | `src/main/java/io/tornadoapi/sdk/TornadoClient.java:253`, `:262`, `:277`, `src/main/java/io/tornadoapi/sdk/model/Batch.java:23` |
-| metadata | Métadonnées d'une URL, Short YouTube, vidéo d'émission Spotify | live | `src/main/java/io/tornadoapi/sdk/TornadoClient.java:322`, `:327`, `:337`, `src/main/java/io/tornadoapi/sdk/model/Metadata.java:24` |
-| usage | Consommation du compte | live | `src/main/java/io/tornadoapi/sdk/TornadoClient.java:343`, `src/main/java/io/tornadoapi/sdk/model/Usage.java:30` |
+| wait | Attente d'un job ou d'un lot jusqu'à un statut terminal | live | `src/main/java/io/tornadoapi/sdk/WaitOptions.java:15`, `src/main/java/io/tornadoapi/sdk/TornadoClient.java:254`, `:309` |
+| bulk | Création de plusieurs jobs en une requête | live | `src/main/java/io/tornadoapi/sdk/TornadoClient.java:268`, `src/main/java/io/tornadoapi/sdk/model/BulkJobRequest.java:26` |
+| batch | Lot : lecture, renommage, démarrage | live | `src/main/java/io/tornadoapi/sdk/TornadoClient.java:274`, `:279`, `:294`, `src/main/java/io/tornadoapi/sdk/model/Batch.java:23` |
+| metadata | Métadonnées d'une URL, Short YouTube, vidéo d'émission Spotify | live | `src/main/java/io/tornadoapi/sdk/TornadoClient.java:345`, `:350`, `:360`, `src/main/java/io/tornadoapi/sdk/model/Metadata.java:24` |
+| usage | Consommation du compte | live | `src/main/java/io/tornadoapi/sdk/TornadoClient.java:366`, `src/main/java/io/tornadoapi/sdk/model/Usage.java:30` |
 | storage | Destination de stockage portée par le job ou par le compte | live | `src/main/java/io/tornadoapi/sdk/model/InlineStorage.java:21` |
 | errors | Hiérarchie des erreurs par statut HTTP | live | `src/main/java/io/tornadoapi/sdk/TornadoException.java:9`, `src/main/java/io/tornadoapi/sdk/TornadoApiException.java:22` |
-| retry | Nouvelles tentatives sur 429 et 5xx | live | `src/main/java/io/tornadoapi/sdk/TornadoClient.java:67` |
+| retry | Nouvelles tentatives sur 429 et 5xx | live | `src/main/java/io/tornadoapi/sdk/TornadoClient.java:73` |
 | webhook | Vérification et lecture des webhooks | live | `src/main/java/io/tornadoapi/sdk/webhook/TornadoWebhooks.java:35`, `:58`, `src/main/java/io/tornadoapi/sdk/webhook/WebhookSignature.java:12` |
 
 ## Règles

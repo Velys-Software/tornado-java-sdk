@@ -8,6 +8,9 @@ import java.util.Objects;
  *
  * <p>Defaults: one status request every 3 seconds (the documentation suggests polling every 2 to
  * 5 seconds as a starting point), for at most 30 minutes.
+ *
+ * <p>The maximum wait also bounds the requests and their retries. Only the last request can pass it,
+ * by 1 second at most.
  */
 public final class WaitOptions {
     public static final Duration DEFAULT_POLL_INTERVAL = Duration.ofSeconds(3);

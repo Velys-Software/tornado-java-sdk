@@ -16,21 +16,23 @@ import java.util.List;
  * @param totalJobs    number of jobs accepted
  * @param jobIds       IDs of the accepted jobs
  * @param rejectedJobs positions in the submitted jobs (from 0) of the items that could not be queued; submit them again. Empty when every item was accepted
+ * @param reencodingNotice informational notice: a requested conversion will not be applied because re-encoding needs a paid plan; not an error
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
 public record BulkJobResponse(
         @JsonProperty("batch_id") String batchId,
         @JsonProperty("total_jobs") Integer totalJobs,
         @JsonProperty("job_ids") List<String> jobIds,
-        @JsonProperty("rejected_jobs") List<Integer> rejectedJobs) {
+        @JsonProperty("rejected_jobs") List<Integer> rejectedJobs,
+        @JsonProperty("reencoding_notice") String reencodingNotice) {
 
     public BulkJobResponse {
         jobIds = ModelLists.copy(jobIds);
         rejectedJobs = ModelLists.copy(rejectedJobs);
     }
 
-    /** A response whose items were all accepted. */
+    /** The components of version 0.1.0: every item accepted, no notice. */
     public BulkJobResponse(String batchId, Integer totalJobs, List<String> jobIds) {
-        this(batchId, totalJobs, jobIds, null);
+        this(batchId, totalJobs, jobIds, null, null);
     }
 }
