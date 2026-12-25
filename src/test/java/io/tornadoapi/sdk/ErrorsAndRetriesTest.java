@@ -6,18 +6,25 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.net.InetAddress;
 import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ErrorsAndRetriesTest {
@@ -193,6 +200,18 @@ class ErrorsAndRetriesTest {
     }
 
     @Test
+    void jobCreationIsNotResentAfterAGatewayErrorEvenWithRetryAdvice() {
+        server.reply(504, "{\"error\":\"gateway timeout\"}", Map.of("Retry-After", "1"));
+        server.reply(201, "{\"job_id\":\"duplicate\"}");
+
+        // The gateway gave up waiting: the API may have created the job.
+        ServerException e = assertThrows(ServerException.class, () -> client.createJob("https://youtube.com/watch?v=x"));
+
+        assertEquals(Duration.ofSeconds(1), e.getRetryAfter());
+        assertEquals(1, server.requests().size());
+    }
+
+    @Test
     void readsAreRetriedOn5xxWithoutRetryAdvice() {
         server.reply(500, "{\"error\":\"Database query failed\"}");
         server.reply(200, "{\"jobs\":[],\"total\":0}");
@@ -279,6 +298,50 @@ class ErrorsAndRetriesTest {
         TornadoTimeoutException e = assertThrows(TornadoTimeoutException.class, () -> fast.getJob("j"));
 
         assertTrue(e.getMessage().contains("timed out"), e.getMessage());
+    }
+
+    @Test
+    void requestTimeoutCoversAResponseBodyThatStalls() throws Exception {
+        CountDownLatch closedByClient = new CountDownLatch(1);
+        try (ServerSocket stalling = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            Thread serving = new Thread(() -> {
+                try (Socket s = stalling.accept()) {
+                    s.getInputStream().read();
+                    s.getOutputStream().write(("HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{\"id\":").getBytes(StandardCharsets.US_ASCII));
+                    s.getOutputStream().flush();
+                    while (s.getInputStream().read() != -1) {
+                        // drain the request until the client closes the connection
+                    }
+                } catch (IOException ignored) {
+                    // a reset is a close too
+                }
+                closedByClient.countDown();
+            });
+            serving.setDaemon(true);
+            serving.start();
+            TornadoClient fast = TornadoClient.builder().apiKey(MockServer.TEST_KEY)
+                    .baseUrl("http://127.0.0.1:" + stalling.getLocalPort())
+                    .requestTimeout(Duration.ofMillis(300)).maxRetries(0).ticker(ticker).build();
+
+            TornadoTimeoutException e = assertTimeoutPreemptively(Duration.ofSeconds(5),
+                    () -> assertThrows(TornadoTimeoutException.class, () -> fast.getJob("j")));
+
+            assertTrue(e.getMessage().contains("timed out"), e.getMessage());
+            assertTrue(closedByClient.await(5, TimeUnit.SECONDS), "the stalled connection must be closed");
+        }
+    }
+
+    @Test
+    void interruptionStopsARequestAndKeepsTheInterruptFlag() {
+        server.reply(200, "{\"id\":\"j\",\"status\":\"Pending\"}", Map.of(), 3000);
+        Thread.currentThread().interrupt();
+        try {
+            assertThrows(TornadoException.class, () -> client.getJob("j"));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        assertTrue(ticker.sleeps().isEmpty());
     }
 
     @Test

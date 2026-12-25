@@ -21,13 +21,24 @@ public class TornadoWaitTimeoutException extends TornadoException {
     private final transient Job lastJob;
     private final transient Batch lastBatch;
 
-    TornadoWaitTimeoutException(String resourceId, Duration timeout, Job lastJob, Batch lastBatch, String lastStatus) {
-        super((lastJob != null ? "Job " : "Batch ") + resourceId + " did not finish within " + timeout
-                + " (last status: " + lastStatus + ")");
+    private TornadoWaitTimeoutException(String kind, String resourceId, Duration timeout, Job lastJob, Batch lastBatch,
+                                        String lastStatus, Throwable cause) {
+        super(kind + ' ' + resourceId + " did not finish within " + timeout
+                + " (last status: " + (lastStatus != null ? lastStatus : "unknown") + ")", cause);
         this.resourceId = resourceId;
         this.timeout = timeout;
         this.lastJob = lastJob;
         this.lastBatch = lastBatch;
+    }
+
+    static TornadoWaitTimeoutException forJob(String id, Duration timeout, Job last, Throwable cause) {
+        return new TornadoWaitTimeoutException("Job", id, timeout, last, null,
+                last != null ? last.status().apiValue() : null, cause);
+    }
+
+    static TornadoWaitTimeoutException forBatch(String id, Duration timeout, Batch last, Throwable cause) {
+        return new TornadoWaitTimeoutException("Batch", id, timeout, null, last,
+                last != null ? last.status().apiValue() : null, cause);
     }
 
     /** Job ID or batch ID that was awaited. */
@@ -40,12 +51,12 @@ public class TornadoWaitTimeoutException extends TornadoException {
         return timeout;
     }
 
-    /** Last job state seen by {@code waitForJob}, or {@code null} for a batch wait. */
+    /** Last job state seen by {@code waitForJob}; {@code null} for a batch wait or when no request succeeded. */
     public Job getLastJob() {
         return lastJob;
     }
 
-    /** Last batch state seen by {@code waitForBatch}, or {@code null} for a job wait. */
+    /** Last batch state seen by {@code waitForBatch}; {@code null} for a job wait or when no request succeeded. */
     public Batch getLastBatch() {
         return lastBatch;
     }

@@ -123,6 +123,15 @@ class TornadoWebhooksTest {
     }
 
     @Test
+    void rejectsATimestampWhoseDistanceOverflows() {
+        Instant now = Instant.ofEpochSecond(1_700_000_000L);
+        for (long t : new long[] {now.getEpochSecond() + Long.MIN_VALUE, Long.MIN_VALUE, Long.MAX_VALUE}) {
+            assertThrows(WebhookVerificationException.class, () -> TornadoWebhooks.parseSignature(
+                    "t=" + t + ",v1=00ff", Duration.ofMinutes(5), now), "t=" + t);
+        }
+    }
+
+    @Test
     void parsesOrganizationEvent() {
         WebhookEvent event = TornadoWebhooks.parseEvent("{\"event\":\"job.completed\",\"delivery_id\":\"d-1\","
                 + "\"at\":\"2026-12-01T10:00:00Z\",\"data\":{\"job_id\":\"j-1\"}}");

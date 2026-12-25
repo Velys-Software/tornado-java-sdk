@@ -77,7 +77,7 @@ switch (job.status()) {
 }
 ```
 
-The default is one request every 3 seconds for at most 30 minutes. When the maximum wait is reached, `TornadoWaitTimeoutException` is thrown with the last job seen; the job is **not** cancelled and keeps running on the server. Long videos can take a while: keep polling or use a webhook rather than cancelling and resubmitting, since a job cancelled while downloading is billed for the data already downloaded.
+The default is one request every 3 seconds for at most 30 minutes. When the maximum wait is reached, `TornadoWaitTimeoutException` is thrown with the last job seen (`null` if no request succeeded); the job is **not** cancelled and keeps running on the server. Long videos can take a while: keep polling or use a webhook rather than cancelling and resubmitting, since a job cancelled while downloading is billed for the data already downloaded.
 
 ## Other operations
 
@@ -193,13 +193,13 @@ try {
 
 - 429 and 5xx responses (except 501) are retried up to `maxRetries` times (default 3) with an increasing delay (500 ms, 1 s, 2 s... plus a little jitter).
 - When the response carries retry advice (`Retry-After` header, or `retry_after` in the JSON body), the SDK waits exactly that long. If the advice is longer than `maxRetryDelay` (default 60 s), the SDK does not shorten it: it throws, and `getRetryAfter()` tells you when to come back.
-- Requests that create jobs (`createJob`, `createBulkJobs`, `retryJob`) are retried on 429, but on 5xx only when the server sent retry advice, and never after a network error: the documentation warns that a failed admission can follow a write that did happen. On such an error, list your jobs before submitting again.
+- Requests that create jobs (`createJob`, `createBulkJobs`, `retryJob`) are retried on 429, but on 5xx only for a 503 that carries retry advice, and never after a network error: the documentation warns that a failed admission can follow a write that did happen. On such an error, list your jobs before submitting again.
 - Read requests are also retried after network errors.
 
 ```java
 TornadoClient tornado = TornadoClient.builder()
         .apiKey(System.getenv("TORNADO_API_KEY"))
-        .requestTimeout(Duration.ofSeconds(90))   // per HTTP request, default 60 s
+        .requestTimeout(Duration.ofSeconds(90))   // per HTTP request, body included, default 60 s
         .connectTimeout(Duration.ofSeconds(5))    // default 10 s
         .maxRetries(5)                            // default 3, 0 disables retries
         .initialRetryDelay(Duration.ofSeconds(1)) // default 500 ms

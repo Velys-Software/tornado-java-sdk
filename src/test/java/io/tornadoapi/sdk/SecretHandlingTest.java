@@ -85,6 +85,16 @@ class SecretHandlingTest {
     }
 
     @Test
+    void keyRefusedAsAHeaderValueIsNotPrinted() {
+        // A key read from a file often ends with a newline.
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> TornadoClient.builder()
+                .apiKey(MockServer.TEST_KEY + "\n").baseUrl(server.baseUrl()).build().getUsage());
+
+        assertNoKey(stackTrace(e));
+        assertTrue(server.requests().isEmpty());
+    }
+
+    @Test
     void keyIsOnlySentInTheApiKeyHeader() {
         server.reply(200, "{\"client_name\":\"x\",\"usage_count\":0,\"storage_usage_gb\":0.0}");
 

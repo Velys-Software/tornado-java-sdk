@@ -20,9 +20,11 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -370,6 +372,50 @@ class JobsTest {
         assertEquals(4, server.requests().size());
         assertEquals(List.of(Duration.ofSeconds(1), Duration.ofSeconds(1), Duration.ofMillis(500)), ticker.sleeps());
         assertTrue(server.requests().stream().allMatch(r -> r.method().equals("GET")));
+    }
+
+    @Test
+    void waitForJobDoesNotOutliveItsTimeoutOnRetries() {
+        server.reply(200, "{\"id\":\"j\",\"status\":\"Processing\"}");
+        for (int i = 0; i < 4; i++) {
+            server.reply(503, "{\"error\":\"unavailable\",\"retry_after\":30}");
+        }
+
+        TornadoWaitTimeoutException e = assertThrows(TornadoWaitTimeoutException.class,
+                () -> client.waitForJob("j", WaitOptions.of(Duration.ofSeconds(1), Duration.ofSeconds(5))));
+
+        assertEquals(JobStatus.PROCESSING, e.getLastJob().status());
+        assertInstanceOf(ServerException.class, e.getCause());
+        assertEquals(List.of(Duration.ofSeconds(1), Duration.ofSeconds(4)), ticker.sleeps());
+        assertEquals(2, server.requests().size());
+    }
+
+    @Test
+    void waitTimeoutBeforeAnyAnswerHasNoLastState() {
+        server.reply(503, "", Map.of("Retry-After", "30"));
+        server.reply(503, "", Map.of("Retry-After", "30"));
+        WaitOptions options = WaitOptions.of(Duration.ofSeconds(1), Duration.ofSeconds(5));
+
+        TornadoWaitTimeoutException job = assertThrows(TornadoWaitTimeoutException.class, () -> client.waitForJob("j", options));
+        TornadoWaitTimeoutException batch = assertThrows(TornadoWaitTimeoutException.class, () -> client.waitForBatch("b", options));
+
+        assertEquals("Job j did not finish within PT5S (last status: unknown)", job.getMessage());
+        assertNull(job.getLastJob());
+        assertEquals("Batch b did not finish within PT5S (last status: unknown)", batch.getMessage());
+        assertNull(batch.getLastBatch());
+    }
+
+    @Test
+    void waitWithAPracticallyInfiniteTimeout() {
+        WaitOptions forever = WaitOptions.of(Duration.ofSeconds(2), Duration.ofSeconds(Long.MAX_VALUE));
+        server.reply(200, "{\"id\":\"j\",\"status\":\"Processing\"}");
+        server.reply(200, "{\"id\":\"j\",\"status\":\"Completed\"}");
+        server.reply(200, "{\"id\":\"b\",\"status\":\"processing\",\"total_episodes\":2}");
+        server.reply(200, "{\"id\":\"b\",\"status\":\"completed\",\"total_episodes\":2}");
+
+        assertEquals(JobStatus.COMPLETED, client.waitForJob("j", forever).status());
+        assertTrue(client.waitForBatch("b", forever).isDone());
+        assertEquals(List.of(Duration.ofSeconds(2), Duration.ofSeconds(2)), ticker.sleeps());
     }
 
     @Test

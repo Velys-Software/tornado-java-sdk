@@ -243,6 +243,8 @@ class BatchAndMetadataTest {
     void urlArgumentsAreValidated() {
         assertThrows(IllegalArgumentException.class, () -> client.getMetadata(" "));
         assertThrows(NullPointerException.class, () -> client.isShort(null));
+        assertThrows(IllegalArgumentException.class, () -> client.getBatch(".."));
+        assertThrows(IllegalArgumentException.class, () -> client.cancelJob("."));
         assertTrue(server.requests().isEmpty());
     }
 }
