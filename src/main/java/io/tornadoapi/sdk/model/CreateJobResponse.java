@@ -26,6 +26,7 @@ import java.util.List;
  * @param videoJobs     job IDs of the playlist or channel videos
  * @param channelId     YouTube channel ID (channel URL)
  * @param playlistId    uploads playlist ID (channel URL)
+ * @param reencodingNotice informational notice: a requested conversion will not be applied because re-encoding needs a paid plan; not an error
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
 public record CreateJobResponse(
@@ -38,12 +39,21 @@ public record CreateJobResponse(
         @JsonProperty("total_videos") Integer totalVideos,
         @JsonProperty("video_jobs") List<String> videoJobs,
         @JsonProperty("channel_id") String channelId,
-        @JsonProperty("playlist_id") String playlistId) {
+        @JsonProperty("playlist_id") String playlistId,
+        @JsonProperty("reencoding_notice") String reencodingNotice) {
 
     public CreateJobResponse {
         episodes = ModelLists.copy(episodes);
         episodeJobs = ModelLists.copy(episodeJobs);
         videoJobs = ModelLists.copy(videoJobs);
+    }
+
+    /** The components of version 0.1.0: the notice is {@code null}. */
+    public CreateJobResponse(String jobId, String batchId, Integer totalEpisodes, Boolean paused,
+            List<Episode> episodes, List<String> episodeJobs, Integer totalVideos, List<String> videoJobs,
+            String channelId, String playlistId) {
+        this(jobId, batchId, totalEpisodes, paused, episodes, episodeJobs, totalVideos, videoJobs, channelId,
+                playlistId, null);
     }
 
     /** {@code true} when the URL created a batch (show, playlist or channel) instead of one job. */
