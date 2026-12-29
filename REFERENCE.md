@@ -1,6 +1,6 @@
 # Tornado Java SDK reference
 
-Describes version 0.1.0 of the SDK.
+Describes version 0.2.0 of the SDK. The [changelog](CHANGELOG.md) lists the differences with 0.1.0.
 
 This page lists the main types and methods of the SDK. For a guided introduction, read the [README](README.md). For the meaning of every API field, read the [API documentation](https://docs.tornadoapi.io).
 
@@ -23,7 +23,7 @@ This page lists the main types and methods of the SDK. For a guided introduction
 ## Installation
 
 ```bash
-git clone --branch v0.1.0 https://github.com/Velys-Software/tornado-java-sdk.git
+git clone --branch v0.2.0 https://github.com/Velys-Software/tornado-java-sdk.git
 cd tornado-java-sdk
 mvn install
 ```
@@ -32,7 +32,7 @@ mvn install
 <dependency>
   <groupId>io.tornadoapi</groupId>
   <artifactId>tornado-sdk</artifactId>
-  <version>0.1.0</version>
+  <version>0.2.0</version>
 </dependency>
 ```
 
@@ -55,14 +55,14 @@ TornadoClient custom = TornadoClient.builder()
 |---|---|---|
 | `apiKey` | required | API key, sent in the `x-api-key` header |
 | `baseUrl` | `https://api.tornadoapi.io` | API base URL; must be an absolute HTTP(S) URL |
-| `requestTimeout` | 60 seconds | Timeout of one HTTP attempt, up to the response headers. In version 0.1.0 it does not cover the reading of the body: a server that stops in the middle of a response can block the call |
+| `requestTimeout` | 60 seconds | Timeout of one HTTP attempt, response body included |
 | `connectTimeout` | 10 seconds | Timeout of the connection; ignored with `httpClient` |
 | `maxRetries` | 3 | Extra attempts after the first one |
 | `initialRetryDelay` | 500 ms | First wait |
 | `maxRetryDelay` | 60 seconds | Longest wait |
-| `httpClient` | internal client | Your own `java.net.http.HttpClient`; configure it not to follow redirects |
+| `httpClient` | internal client | Your own `java.net.http.HttpClient`; it must not follow redirects, which is the JDK default |
 
-`build()` throws `IllegalArgumentException` for a blank key or for an initial delay longer than the maximum. The SDK reads no environment variable by itself.
+`build()` throws `IllegalArgumentException` for a key that is blank or that an HTTP header cannot carry, for an `HttpClient` that follows redirects, and for an initial delay longer than the maximum. The SDK reads no environment variable by itself.
 
 ## Methods
 
@@ -148,6 +148,8 @@ The builders check some rules before sending: 1 to 100 clips, `clips` or `clipSt
 | `subtitleUrl` | Delivery URL of the subtitles |
 | `thumbnailUrl` | Delivery URL of the thumbnail |
 | `clipFiles` | One entry per clip, in request order |
+| `contentNotice` | Set when the file does not start at the beginning of the video |
+| `reencodingNotice` | Set when the file was delivered without the conversion asked for |
 | `fileSize` | Size of the delivered file, in bytes |
 | `error` | Human-readable reason; the text can change |
 | `errorType` | `error` or `warning` |
@@ -185,13 +187,13 @@ The `JobStatus` constants are `PENDING`, `PROCESSING`, `COMPLETED`, `FAILED`, `W
 | Poll interval | 3 seconds |
 | Timeout | 30 minutes |
 
-Build it with `WaitOptions.of(pollInterval, timeout)`, or change the defaults with `WaitOptions.defaults().withTimeout(...)` and `withPollInterval(...)`. When the time is over, `TornadoWaitTimeoutException` is thrown, with `getResourceId()`, `getTimeout()`, `getLastJob()` and `getLastBatch()`.
+Build it with `WaitOptions.of(pollInterval, timeout)`, or change the defaults with `WaitOptions.defaults().withTimeout(...)` and `withPollInterval(...)`. When the time is over, `TornadoWaitTimeoutException` is thrown, with `getResourceId()`, `getTimeout()`, `getLastJob()` and `getLastBatch()`, which return `null` if no read succeeded. The limit also bounds the requests and their retries; only the last request can pass it, by 1 second at most.
 
 ## Bulk requests and batches
 
 A bulk request and a batch are different things:
 
-- A **bulk request** submits 1 to 100 URLs that share the same options. Its `batch_id` groups the jobs, but it cannot be read with `GET /batch/{id}`: follow each returned job ID. The API can accept only part of the list: compare the returned total with the number of URLs you sent. `rejected_jobs` in the response then gives the refused positions, from 0. This version does not expose that field.
+- A **bulk request** submits 1 to 100 URLs that share the same options. Its `batch_id` groups the jobs, but it cannot be read with `GET /batch/{id}`: follow each returned job ID. The API can accept only part of the list: compare the returned total with the number of URLs you sent. `rejectedJobs()` then gives the positions, from 0, of the items to submit again. It is empty when every item was accepted.
 - A **batch** is created by the API when the URL of a job is a playlist, a channel or a Spotify show. It has its own status and counters. A video link that also names a playlist (`watch?v=…&list=PL…`) counts as a playlist: every video is downloaded, and each one is billed.
 
 | Batch status | Meaning |
@@ -219,7 +221,7 @@ All exceptions are unchecked and derive from `TornadoException`.
 | `ConflictException` | 409 |
 | `RateLimitException` | 429 |
 | `ServerException` | 5xx |
-| `TornadoConnectionException` | No HTTP response |
+| `TornadoConnectionException` | No complete HTTP response |
 | `TornadoTimeoutException` | Timeout; derives from `TornadoConnectionException` |
 | `TornadoWaitTimeoutException` | A wait reached its limit |
 | `WebhookVerificationException` | Invalid webhook header or body |
@@ -233,14 +235,21 @@ Branch on the status and on the failure kind, not on the text of the error.
 | Situation | Reads and repeatable calls | `createJob`, `createBulkJobs`, `retryJob` |
 |---|---|---|
 | 429 | retried | retried |
-| 5xx except 501 | retried | retried only when the API gives a delay |
+| 503 with a delay given by the API | retried | retried |
+| Other 5xx, except 501 | retried | not retried |
 | Network error or timeout | retried | not retried |
+
+When the API accepted a creation but the answer was cut, nothing is sent again. The exception says that the job was created and its ID lost: find it with `listJobs`.
+
+When the answer to `cancelJob` or `deleteJobFile` is lost, the next attempt can get a 400 because the first one worked. `cancelJob` then reads the job once and succeeds if it is `Cancelled`. `deleteJobFile` throws the first failure, not the misleading 400.
 
 The wait doubles at each attempt, with up to 20% of random jitter. A delay given by the API is respected. A delay above `maxRetryDelay` is not waited: the exception is thrown at once.
 
 The default HTTP client does not follow redirects.
 
-**Before you submit again after an error:** an error without a response does not prove that nothing was created. The API can keep creating jobs, for example for a long channel, after the client gave up. Look at `listJobs` first, because a second submission is downloaded and billed too.
+**Before you submit again after an error:** an error without a response does not prove that nothing was created. The API can keep creating jobs, for example for a long channel, after the client gave up. Look at `listJobs` first, because a second submission is downloaded and billed too. The jobs of a batch carry its batch ID.
+
+**Large playlists, channels and shows** can take minutes to list, and the API answers only once the list is complete. Use a client built with `.requestTimeout(Duration.ofMinutes(2))` for that call. Beyond about 2 minutes, a gateway can answer 5xx while the batch is still being created.
 
 The end of a wait does not stop the job: it continues on the server. [Cancelling a job](https://docs.tornadoapi.io/api-reference/jobs/cancel) while it downloads is billed for the data already downloaded.
 
@@ -303,15 +312,13 @@ if (!created.isBatch()) {
 Submit several URLs:
 
 ```java
-BulkJobResponse bulk = tornado.createBulkJobs(BulkJobRequest.builder()
-        .addJob("https://www.youtube.com/watch?v=VIDEO_ID")
-        .addJob("https://www.youtube.com/watch?v=VIDEO_ID_2", "second")
-        .folder("my-folder")
-        .build());
+List<BulkJobItem> items = List.of(
+        BulkJobItem.of("https://www.youtube.com/watch?v=VIDEO_ID"),
+        BulkJobItem.of("https://www.youtube.com/watch?v=VIDEO_ID_2", "second"));
+BulkJobResponse bulk = tornado.createBulkJobs(
+        BulkJobRequest.builder().addJobs(items).folder("my-folder").build());
 System.out.println(bulk.jobIds());
-if (bulk.jobIds().size() < 2) {
-    System.err.println("Some URLs were refused");
-}
+List<BulkJobItem> again = bulk.rejectedJobs().stream().map(items::get).toList(); // submit these again
 ```
 
 Verify an organization webhook (endpoint in shared key mode):
@@ -336,7 +343,7 @@ mvn test
 mvn -Pkotlin test
 ```
 
-The second command also compiles and runs the Kotlin usage test. The [README](README.md#development) gives the same commands in a container. Tests use a local HTTP server and never call the real API.
+The second command also compiles and runs the Kotlin usage test. The [README](README.md#development) gives the same commands in a container. Tests use a local HTTP server and never call the real API. `DocumentationTest` compares the types with the fields of the API documentation. GitHub Actions runs the tests on Java 17 and 25, and the Kotlin test on Java 17.
 
 | Path under `src/main/java/io/tornadoapi/sdk/` | Content |
 |---|---|
@@ -348,4 +355,4 @@ The second command also compiles and runs the Kotlin usage test. The [README](RE
 
 ## Publishing
 
-The current distribution is the Git tag `v0.1.0`. The version is set in `pom.xml` and in the constant `TornadoClient.VERSION`. The `release` profile of `pom.xml` prepares a publication to Maven Central with `mvn -Prelease deploy`. It needs an approved namespace, a publishing token and a signing key, and it does not publish automatically: a person confirms the upload. The repository contains no release automation.
+The SDK is distributed by Git tags, such as `v0.2.0`. The version is set in `pom.xml` and in the constant `TornadoClient.VERSION`. The `release` profile of `pom.xml` prepares a publication to Maven Central with `mvn -Prelease deploy`. It needs an approved namespace, a publishing token and a signing key, and it does not publish automatically: a person confirms the upload. The repository contains no release automation.
