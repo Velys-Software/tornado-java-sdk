@@ -148,7 +148,7 @@ The builders check some rules before sending: 1 to 100 clips, `clips` or `clipSt
 | `subtitleUrl` | Delivery URL of the subtitles |
 | `thumbnailUrl` | Delivery URL of the thumbnail |
 | `clipFiles` | One entry per clip, in request order |
-| `contentNotice` | Set when the file does not start at the beginning of the video |
+| `contentNotice` | Set on a full-video job whose file starts later than the video, because the first part of a live replay could not be retrieved |
 | `reencodingNotice` | Set when the file was delivered without the conversion asked for |
 | `fileSize` | Size of the delivered file, in bytes |
 | `error` | Human-readable reason; the text can change |
@@ -213,7 +213,7 @@ All exceptions are unchecked and derive from `TornadoException`.
 
 | Exception | Raised for |
 |---|---|
-| `TornadoApiException` | HTTP error, base of the classes below |
+| `TornadoApiException` | HTTP error, base of the seven classes below, down to `ServerException` |
 | `BadRequestException` | 400, 413, 415, 422 |
 | `AuthenticationException` | 401 |
 | `PermissionDeniedException` | 403 |
